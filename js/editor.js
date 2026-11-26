@@ -55,7 +55,7 @@ function defaultMaterial(m, kind) {
   return (m.materials.find(x => x.id === prefer) || m.materials[0] || {}).id || null;
 }
 function newId(m, prefix) {
-  const ids = new Set([...m.materials, ...m.floors, ...m.elements, ...m.rooms, ...m.sensors].map(x => x.id));
+  const ids = new Set([...m.materials, ...m.floors, ...m.elements, ...m.rooms, ...m.sensors, ...m.constitution.rules].map(x => x.id));
   let i = 1; while (ids.has(prefix + i)) i++; return prefix + i;
 }
 
@@ -101,7 +101,7 @@ function addFloor(silent) {
   const level = top ? top.level + 1 : 1;
   const bottom = top ? r2(top.top + 0.25) : 0;
   const id = newId(m, 'f');
-  const fl = { id, name: level + ' ' + t('floorShort'), level, bottom, top: r2(bottom + 3) };
+  const fl = { id, name: L(level + ' этаж', 'Floor ' + level), level, bottom, top: r2(bottom + 3) };
   // Крышу и всё, что выше прежнего верхнего этажа, поднять на высоту нового этажа.
   if (!silent && top) {
     const lift = r2(fl.top - top.top);
@@ -202,3 +202,97 @@ document.addEventListener('keydown', ev => {
     if (undo()) render();
   }
 });
+
+// ===== Этап 3: датчики =====
+function addSensor(type) {
+  const f = selected && findAny(model, selected);
+  if (!f) return { error: 'selectTargetFirst' };
+  const target = f.type === 'sensor' ? findAny(model, f.item.target) : f;
+  if (!target) return { error: 'selectTargetFirst' };
+  remember();
+  const id = newId(model, 's-'), st = SENSOR_TYPES[type];
+  model.sensors.push({ id, type, target: target.item.id, position: center(target.item.shape).map(r2), unit: st.unit, normMin: st.min, normMax: st.max });
+  selected = id;
+  return { text: t(type) + ': ' + t('added') };
+}
+function updateSensor(field, value) {
+  const x = model.sensors.find(s => s.id === selected);
+  if (!x) return;
+  if (field === 'type') {
+    remember();
+    const st = SENSOR_TYPES[value];
+    Object.assign(x, { type: value, unit: st.unit, normMin: st.min, normMax: st.max });
+    return;
+  }
+  if (field === 'target') { remember(); x.target = value; x.position = center(findAny(model, value).item.shape).map(r2); return; }
+  if (field === 'normMin' || field === 'normMax') {
+    const v = Number(value);
+    if (!isFinite(v)) return 'badNumber';
+    const min = field === 'normMin' ? v : x.normMin, max = field === 'normMax' ? v : x.normMax;
+    if (min > max) return 'minGreaterMax';
+    remember(); x[field] = v;
+  }
+}
+
+// ===== Этап 4: материалы =====
+function addMaterial() {
+  remember();
+  const id = newId(model, 'm-');
+  model.materials.push({ id, name: t('material') + ' ' + id.slice(2), status: 'today', adaptive: null });
+  return id;
+}
+function updateMaterial(id, field, value) {
+  const x = model.materials.find(mm => mm.id === id);
+  if (!x) return;
+  remember();
+  if (field === 'property') x.adaptive = value ? { property: value, note: (x.adaptive && x.adaptive.note) || t('prop_' + value) } : null;
+  else if (field === 'note') { if (x.adaptive) x.adaptive.note = value.trim(); }
+  else x[field] = typeof value === 'string' ? value.trim() : value;
+}
+function deleteMaterial(id) {
+  const used = model.elements.filter(e => e.material === id).length;
+  if (used && !confirm(t('confirmDeleteMaterial').replace('{n}', used))) return false;
+  remember();
+  model.materials = model.materials.filter(mm => mm.id !== id);
+  model.elements.forEach(e => { if (e.material === id) e.material = null; });
+  return true;
+}
+
+// ===== Этап 5: Конституция =====
+function movePriority(p, dir) {
+  const arr = model.constitution.priorities, i = arr.indexOf(p), j = i + dir;
+  if (i < 0 || j < 0 || j >= arr.length) return false;
+  remember();
+  [arr[i], arr[j]] = [arr[j], arr[i]];
+  return true;
+}
+function addRule(kind) {
+  remember();
+  const id = newId(model, 'c-');
+  const base = { id, kind, text: '' };
+  if (kind === 'limit') Object.assign(base, { sensorType: 'temperature', min: 18, max: 26 });
+  if (kind === 'forbid') Object.assign(base, { action: 'open-window', from: '23:00', to: '07:00' });
+  base.text = ruleText(base);
+  model.constitution.rules.push(base);
+}
+// Текст правила по его полям (для «предела» и «запрета»).
+function ruleText(r) {
+  if (r.kind === 'limit') return `${t(r.sensorType)}: ${r.min} … ${r.max} ${SENSOR_TYPES[r.sensorType].unit}`;
+  if (r.kind === 'forbid') return `${t('forbidWord')}: ${t('act_' + r.action)}${r.from || r.to ? ` (${r.from}–${r.to})` : ''}`;
+  return r.text;
+}
+function updateRule(id, field, value) {
+  const r = model.constitution.rules.find(x => x.id === id);
+  if (!r) return;
+  if ((field === 'min' || field === 'max') && !isFinite(Number(value))) return 'badNumber';
+  if (field === 'min' && Number(value) > Number(r.max)) return 'minGreaterMax';
+  if (field === 'max' && Number(value) < Number(r.min)) return 'minGreaterMax';
+  if ((field === 'from' || field === 'to') && value && !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return 'badTime';
+  remember();
+  r[field] = ['min', 'max'].includes(field) ? Number(value) : value;
+  if (r.kind !== 'principle') r.text = ruleText(r);
+}
+function deleteRule(id) {
+  remember();
+  model.constitution.rules = model.constitution.rules.filter(x => x.id !== id);
+}

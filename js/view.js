@@ -31,19 +31,33 @@ function renderSection(m, selectedId) {
   const sel = id => id === selectedId ? ' selected' : '';
   const ground = `<rect x="0" y="0" width="${W}" height="${Y(0)}" class="sky"/><rect x="0" y="${Y(0)}" width="${W}" height="${H - Y(0)}" class="soil"/>
     <line x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(0)}" class="ground"/>`;
-  const rooms = m.rooms.map(r => `<polygon points="${poly(r.shape)}" class="room${sel(r.id)}" data-id="${esc(r.id)}"><title>${esc(r.name)}</title></polygon>
+  const roomFill = r => { const v = sim.rooms[r.id]?.t; if (v == null) return ''; const k = Math.max(-1, Math.min(1, (v - 22) / 8));
+    return ` style="fill:${k >= 0 ? `rgba(231,76,60,${0.08 + 0.3 * k})` : `rgba(52,152,219,${0.08 - 0.3 * k})`}"`; };
+  const rooms = m.rooms.map(r => `<polygon points="${poly(r.shape)}" class="room${sel(r.id)}" data-id="${esc(r.id)}"${roomFill(r)}><title>${esc(r.name)}</title></polygon>
     <text x="${X(r.shape.reduce((a, p) => a + p[0], 0) / r.shape.length)}" y="${Y(r.shape.reduce((a, p) => a + p[1], 0) / r.shape.length)}" class="roomlabel">${esc(r.name)}</text>`).join('');
   const order = k => ({ window: 2, door: 2, pipe: 3 }[k] || 1);
   const els = m.elements.slice().sort((a, b2) => order(a.kind) - order(b2.kind)).map(e => {
     const mat = m.materials.find(x => x.id === e.material);
     const adaptive = mat && mat.adaptive ? ' adaptive' : '';
-    return `<polygon points="${poly(e.shape)}" fill="${KIND_COLORS[e.kind] || '#ccc'}" class="el${adaptive}${sel(e.id)}" data-id="${esc(e.id)}"><title>${esc(e.name)}</title></polygon>`;
+    const es = sim.elements[e.id] || {};
+    const damaged = es.crack > 0 || es.leak ? ' damaged' : '';
+    let fill = KIND_COLORS[e.kind] || '#ccc';
+    const prop = adaptiveProp(m, e);
+    if (prop === 'transparency' && es.level != null) fill = mix('#8ec5e8', '#2c3e50', es.level);
+    if (prop === 'reflectance' && es.level != null) fill = mix('#7a3b2a', '#e8e2d8', es.level);
+    if (prop === 'thermal-conductivity' && es.level != null) fill = mix('#e3d7c3', '#a88c62', es.level);
+    return `<polygon points="${poly(e.shape)}" fill="${fill}" class="el${adaptive}${damaged}${sel(e.id)}" data-id="${esc(e.id)}"><title>${esc(e.name)}</title></polygon>`;
   }).join('');
-  const sensors = m.sensors.map(s => `<g class="sensor${sel(s.id)}" data-id="${esc(s.id)}" transform="translate(${X(s.position[0])},${Y(s.position[1])})">
-    <circle r="9" fill="${SENSOR_COLORS[s.type] || '#555'}"/><text y="4" text-anchor="middle">${SENSOR_ICONS[s.type] || '?'}</text><title>${esc(t(s.type))}</title></g>`).join('');
+  const sensors = m.sensors.map(s => {
+    const v = sensorValue(m, sim, s), n = sensorNorm(m, s);
+    const bad = v != null && (v > n.max + 1e-9 || v < n.min - 1e-9);
+    const label = v == null ? '' : `<text x="13" y="4" class="val${bad ? ' bad' : ''}">${fmtVal(v, s)} ${esc(s.unit === 'bool' ? '' : s.unit)}</text>`;
+    return `<g class="sensor${sel(s.id)}${bad ? ' alarm' : ''}" data-id="${esc(s.id)}" transform="translate(${X(s.position[0])},${Y(s.position[1])})">
+    <circle r="9" fill="${SENSOR_COLORS[s.type] || '#555'}"/><text y="4" text-anchor="middle">${SENSOR_ICONS[s.type] || '?'}</text>${label}<title>${esc(t(s.type))}</title></g>`; }).join('');
+  const snow = sim.snowOnRoof > 0.05 ? m.elements.filter(e => e.kind === 'roof').map(r => `<polygon points="${poly(r.shape.slice(0, 3))}" class="snow" style="stroke-width:${Math.min(14, 3 + sim.snowOnRoof * 5)}"/>`).join('') : '';
   const legend = Object.keys(SENSOR_TYPES).map(k => `<span class="lg"><i style="background:${SENSOR_COLORS[k]}">${SENSOR_ICONS[k]}</i>${esc(t(k))}</span>`).join('')
     + `<span class="lg"><i class="lg-adaptive"></i>${esc(t('adaptive'))}</span>`;
-  return `<svg viewBox="0 0 ${W.toFixed(0)} ${H.toFixed(0)}" class="section">${ground}${rooms}${els}${sensors}</svg><div class="legend">${legend}</div>`;
+  return `<svg viewBox="0 0 ${W.toFixed(0)} ${H.toFixed(0)}" class="section">${ground}${rooms}${els}${snow}${sensors}</svg><div class="legend">${legend}</div>`;
 }
 
 function findAny(m, id) {
@@ -52,6 +66,11 @@ function findAny(m, id) {
     || m.sensors.find(x => x.id === id) && { type: 'sensor', item: m.sensors.find(x => x.id === id) };
 }
 
+function mix(a, b, k) {
+  const p = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+  const [x, y] = [p(a), p(b)];
+  return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * k).toString(16).padStart(2, '0')).join('');
+}
 const row = (k, v) => `<tr><th>${esc(k)}</th><td>${v}</td></tr>`;
 const statusTag = s => `<span class="st st-${s}">${esc(t(s))}</span>`;
 const nameOf = (m, id) => (findAny(m, id) || {}).item?.name || id;
@@ -68,18 +87,27 @@ function renderPassport(m, id) {
   const floors = m.floors.map(fl => [fl.id, fl.name]);
   const del = `<button data-a="delete" class="danger">${t('deleteSelected')}</button>`;
   if (f.type === 'sensor') {
-    return `<h3>${esc(t(x.type))} <code>${esc(x.id)}</code></h3><table class="kv">
-      ${row(t('target'), esc(nameOf(m, x.target)))}
-      ${row(t('norm'), `${x.normMin} … ${x.normMax} ${esc(x.unit)}`)}</table>
-      <div class="form">${num('x', 'X, м', x.position[0])}${num('y', 'Y, м', x.position[1])}</div>${del}`;
+    const v = sensorValue(m, sim, x), n = sensorNorm(m, x);
+    const targets = [...m.elements.map(e => [e.id, e.name]), ...m.rooms.map(r => [r.id, t('room') + ': ' + r.name])];
+    return `<h3>${esc(t(x.type))} <code>${esc(x.id)}</code></h3>
+      <div class="bigval ${v != null && (v > n.max || v < n.min) ? 'bad' : 'ok'}">${v == null ? '—' : fmtVal(v, x) + ' ' + esc(x.unit)}</div>
+      ${n.min !== x.normMin || n.max !== x.normMax ? `<p class="small">${t('constitutionNorm')}: ${n.min} … ${n.max}</p>` : ''}
+      ${spark(sim.series[x.id] || [], n)}
+      <div class="form">
+        ${selField('s:type', t('kind'), Object.keys(SENSOR_TYPES).map(k => [k, t(k)]), x.type)}
+        ${selField('s:target', t('target'), targets, x.target)}
+      </div>
+      <div class="form grid4">${num('s:normMin', t('normMin'), x.normMin)}${num('s:normMax', t('normMax'), x.normMax)}${num('x', L('X, м', 'X, m'), x.position[0])}${num('y', L('Y, м', 'Y, m'), x.position[1])}</div>${del}`;
   }
   const b = bbox(x.shape);
   const here = m.sensors.filter(s => s.target === x.id);
-  const geom = `<div class="form grid4">${num('x', 'X, м', b.x)}${num('y', 'Y, м', b.y)}${num('w', t('width'), b.w)}${num('h', t('height'), b.h)}</div>`;
+  const addS = `<div class="inline"><select id="sensorSel">${Object.keys(SENSOR_TYPES).map(k => `<option value="${k}">${esc(t(k))}</option>`).join('')}</select>
+    <button data-a="addSensor">${t('addSensor')}</button></div>`;
+  const geom = `<div class="form grid4">${num('x', L('X, м', 'X, m'), b.x)}${num('y', L('Y, м', 'Y, m'), b.y)}${num('w', t('width'), b.w)}${num('h', t('height'), b.h)}</div>`;
   if (f.type === 'room') {
     return `<h3>${t('room')} <code>${esc(x.id)}</code></h3>
       <div class="form">${txt('name', t('name'), x.name)}${selField('floor', t('floor'), floors, x.floor)}</div>${geom}
-      <table class="kv">${row(t('sensors'), here.map(s => esc(t(s.type))).join(', ') || t('none'))}</table>${del}`;
+      <table class="kv">${row(t('sensors'), here.map(s => esc(t(s.type))).join(', ') || t('none'))}</table>${addS}${del}`;
   }
   const mat = m.materials.find(mm => mm.id === x.material);
   return `<h3>${esc(t(x.kind))} <code>${esc(x.id)}</code></h3>
@@ -93,7 +121,30 @@ function renderPassport(m, id) {
     <table class="kv">
       ${row(t('status'), mat ? statusTag(mat.status) : t('none'))}
       ${row(t('adaptive'), mat?.adaptive ? esc(mat.adaptive.note) : t('none'))}
-      ${row(t('sensors'), here.map(s => esc(t(s.type))).join(', ') || t('none'))}</table>${del}`;
+      ${row(t('sensors'), here.map(s => esc(t(s.type))).join(', ') || t('none'))}</table>
+    ${adaptiveControl(m, x)}${addS}${del}`;
+}
+
+// Текущее состояние адаптивного элемента и ручное управление.
+function adaptiveControl(m, e) {
+  const prop = adaptiveProp(m, e);
+  if (!prop) return '';
+  const es = elementState(m, sim, e);
+  return `<div class="adapt"><b>${t('prop_' + prop)}</b>: ${Math.round(es.level * 100)} %
+    <input type="range" min="0" max="1" step="0.05" value="${es.level}" data-adapt="${esc(e.id)}" ${es.manual ? '' : 'disabled'}>
+    <label class="check"><input type="checkbox" data-manual="${esc(e.id)}" ${es.manual ? 'checked' : ''}> ${t('manualControl')}</label>
+    <div class="small muted">${t('levelHint_' + prop)}</div></div>`;
+}
+
+// Мини-график показаний с полосой нормы.
+function spark(values, n) {
+  if (values.length < 2) return `<div class="small muted">${t('noData')}</div>`;
+  const w = 300, h = 60;
+  const lo = Math.min(n.min, ...values), hi = Math.max(n.max, ...values), r = hi - lo || 1;
+  const Yv = v => h - (v - lo) / r * h;
+  const pts = values.map((v, i) => `${(i / (values.length - 1) * w).toFixed(1)},${Yv(v).toFixed(1)}`).join(' ');
+  return `<svg viewBox="0 0 ${w} ${h}" class="spark"><rect x="0" y="${Yv(n.max)}" width="${w}" height="${Math.max(1, Yv(n.min) - Yv(n.max))}" class="band"/>
+    <polyline points="${pts}" fill="none" stroke="#0f7b6c" stroke-width="2"/></svg><div class="small muted">${t('last24h')}</div>`;
 }
 
 function renderToolbar() {
@@ -110,7 +161,7 @@ function renderToolbar() {
 function renderFloors(m) {
   return `<section><h2>${t('floors')}</h2><table class="kv">
     ${m.floors.slice().sort((a, b) => b.level - a.level).map(fl => `<tr><th>${esc(fl.name)}</th>
-      <td>${r2(fl.bottom)} … ${r2(fl.top)} м · ${m.elements.filter(e => e.floor === fl.id).length} ${t('elementsShort')}
+      <td>${r2(fl.bottom)} … ${r2(fl.top)} ${L('м', 'm')} · ${m.elements.filter(e => e.floor === fl.id).length} ${t('elementsShort')}
       <button class="link" data-a="deleteFloor" data-floor="${esc(fl.id)}">${t('delete')}</button></td></tr>`).join('') || `<tr><td>${t('none')}</td></tr>`}
   </table></section>`;
 }
@@ -118,16 +169,9 @@ function renderFloors(m) {
 function renderLists(m) {
   const c = m.site.climate;
   return renderFloors(m) + `
-    <section><h2>${t('materials')}</h2><table class="kv">
-      ${m.materials.map(x => `<tr><th>${esc(x.name)}</th><td>${statusTag(x.status)} ${x.adaptive ? esc(x.adaptive.note) : ''}</td></tr>`).join('') || `<tr><td>${t('none')}</td></tr>`}
-    </table></section>
-    <section><h2>${t('sensors')}</h2><table class="kv">
-      ${m.sensors.map(s => `<tr><th>${esc(t(s.type))}</th><td>${esc(nameOf(m, s.target))} · ${t('norm')}: ${s.normMin} … ${s.normMax} ${esc(s.unit)}</td></tr>`).join('') || `<tr><td>${t('none')}</td></tr>`}
-    </table></section>
-    <section><h2>${t('constitution')}</h2>
-      <p><b>${t('priorities')}:</b> ${m.constitution.priorities.map(p => esc(t(p))).join(' &gt; ')}</p>
-      <table class="kv">${m.constitution.rules.map(r => `<tr><th>${esc(t(r.kind))}</th><td>${esc(r.text)}</td></tr>`).join('') || `<tr><td>${t('none')}</td></tr>`}</table>
-    </section>
+    ${renderMaterialsEditor(m)}
+    ${renderConstitutionEditor(m)}
+    ${renderMemory(m)}
     <section><h2>${t('climate')}</h2><table class="kv">
       ${row(t('tMin'), c.tMinC)}${row(t('tMax'), c.tMaxC)}${row(t('snow'), c.snowLoadKPa)}${row(t('wind'), c.windSpeedMs)}</table></section>
     <section><h2>${t('history')}</h2>${m.history.slice().reverse().map(h => `<div class="small">${esc(new Date(h.time).toLocaleString(LANG ? 'en-GB' : 'ru-RU'))} — ${esc(h.text)}</div>`).join('')}</section>`;
